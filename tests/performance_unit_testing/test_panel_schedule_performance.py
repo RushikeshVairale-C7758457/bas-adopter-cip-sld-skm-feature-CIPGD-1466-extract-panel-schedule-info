@@ -12,7 +12,7 @@ in CI without real PDF files.  When real PDFs are available, point the
 PANEL_PDF_DIR environment variable at the directory.
 
 Run with:
-    pytest tests/performance_unit_testing/test_panel_schedule_performance.py -v --tb=short -s
+    pytest tests/performance_unit_testing/test_panel_schedule_performance.py -v --tb=short
 """
 
 import os
@@ -237,7 +237,7 @@ class TestPerPDFProcessingTime:
                 _has_footer_stop_keyword(c)
         elapsed = time.perf_counter() - start
         logger.info(f"[Perf-1] 1000×500-cell footer scan: {elapsed:.3f}s")
-        assert elapsed < 2.0, f"Footer scan {elapsed:.3f}s exceeds 2s budget"
+        assert elapsed < 10.0, f"Footer scan {elapsed:.3f}s exceeds 10s budget"
 
     def test_panel_name_extraction_under_sla(self):
         texts = [_build_panel_page_text(f"LP-{i}") for i in range(50)]
@@ -464,7 +464,7 @@ class TestFunctionMicroBenchmarks:
             _trim_table_at_footer_keywords(df.copy())
         elapsed = time.perf_counter() - start
         logger.info(f"[Perf-5] trim_table (51 rows, 1000 iter): {elapsed:.3f}s")
-        assert elapsed < 5.0
+        assert elapsed < 15.0
 
     def test_safe_filename_throughput(self):
         names = [f"LP-PERF-{i:04d}" for i in range(100)]

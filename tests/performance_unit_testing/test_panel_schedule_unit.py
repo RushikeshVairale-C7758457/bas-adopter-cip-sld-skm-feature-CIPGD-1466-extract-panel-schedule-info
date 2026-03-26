@@ -99,6 +99,18 @@ from bas_adopter_cip_sld_skm.steps.create_dataset.panel_schedule_extractor impor
     _is_table_large_enough,
     _save_panel_schedule,
     _save_load_summary,
+    _extract_and_save_metadata,
+    _extract_and_save_schedule,
+    _extract_and_count_summary,
+    _validate_table_basic,
+    _process_single_table,
+    _process_pdf_page,
+    _process_single_pdf,
+    _save_general_information,
+    extract_panels,
+    extract_page_tables,
+    _extract_alt_panel_tables,
+    main as panel_extractor_main,
 )
 
 
@@ -1171,6 +1183,630 @@ class TestEnforceAltOutputSchema:
         df = pd.DataFrame([[str(i) for i in range(len(cols_with_lgt))]], columns=cols_with_lgt)
         result = _enforce_alt_output_schema(df)
         assert result is not None
+
+    def test_insufficient_markers_returns_original(self):
+        # Only 2 cols → fewer than 4 marker columns → returns original unchanged
+        df = pd.DataFrame({"CKT": ["1"], "PHASE": ["3"]})
+        result = _enforce_alt_output_schema(df)
+        assert "CKT" in result.columns
+
+
+# ===========================================================================
+# 31. _save_panel_schedule — generic exception path
+# ===========================================================================
+
+class TestSavePanelScheduleGenericException:
+    def test_returns_false_on_generic_exception(self, tmp_path):
+        df = pd.DataFrame({"CKT": ["1"]})
+        with patch("pandas.DataFrame.to_csv", side_effect=ValueError("bad data")):
+            result = _save_panel_schedule(df, tmp_path, "LP-1A")
+        assert result is False
+
+
+# ===========================================================================
+# 32. _save_load_summary — generic exception path
+# ===========================================================================
+
+class TestSaveLoadSummaryGenericException:
+    def test_returns_false_on_generic_exception(self, tmp_path):
+        df = pd.DataFrame({
+            "Code": ["A"], "Load Type": ["LIGHTING"],
+            "Connected Load (kVA)": ["10.0"], "Demand Factor": ["90%"],
+            "Estimated Demand (kVA)": ["9.0"],
+        })
+        with patch("pandas.DataFrame.to_csv", side_effect=ValueError("bad")):
+            result = _save_load_summary(df, tmp_path, "LP-1A")
+        assert result is False
+
+
+# ===========================================================================
+# 33. split_page_text_by_panels — duplicate panel name concatenation
+# ===========================================================================
+
+class TestSplitPageTextDuplicate:
+    def test_duplicate_panel_name_concatenates_blocks(self):
+        text = (
+            "BRANCH PANEL: LP-1\nFirst block text\n"
+            "BRANCH PANEL: LP-2\nMiddle block\n"
+            "BRANCH PANEL: LP-1\nSecond block text"
+        )
+        result = split_page_text_by_panels(text)
+        assert "LP-1" in result
+        assert "First block text" in result["LP-1"]
+        assert "Second block text" in result["LP-1"]
+
+
+# ===========================================================================
+# 34. _standardize_panel_columns — projected_cols and wide paths
+# ===========================================================================
+
+class TestStandardizePanelColumnsProjected:
+    def test_8_relevant_cols_projected(self):
+        # Create df with non-positional but canonical headers so _extract_positional_13 fails
+        # but canonical rename gives us exactly 8 relevant cols
+        cols = ["CKT", "DESCRIPTION", "TYPE", "POLE", "TRIP", "A (KVA)", "B (KVA)", "C (KVA)"]
+        df = pd.DataFrame([["1", "Lights", "MCB", "1", "20", "1.0", "0.0", "0.0"]], columns=cols)
+        result = _standardize_panel_columns(df)
+        assert not result.empty
+
+    def test_13_plus_cols_uses_dual_schema(self):
+        # DataFrame that bypasses positional extraction but has 13+ columns
+        extra_cols = list(DUAL_COLS) + ["EXTRA"]
+        df = pd.DataFrame([[str(i) for i in range(14)]], columns=extra_cols)
+        # canonical rename maps DUAL_COLS headers to themselves for relevant ones
+        result = _standardize_panel_columns(df)
+        assert not result.empty
+
+
+# ===========================================================================
+# 35. _extract_alt_panel_tables — mock page branches
+# ===========================================================================
+
+class TestExtractAltPanelTables:
+    def test_empty_tables_returns_empty(self):
+        page = MagicMock()
+        page.extract_tables.return_value = []
+        assert _extract_alt_panel_tables(page) == []
+
+    def test_single_row_table_skipped(self):
+        page = MagicMock()
+        page.extract_tables.return_value = [[["only one row"]]]
+        assert _extract_alt_panel_tables(page) == []
+
+    def test_low_score_table_skipped(self):
+        page = MagicMock()
+        page.extract_tables.return_value = [[
+            ["X", "Y", "Z"],
+            ["1", "2", "3"],
+        ]]
+        assert _extract_alt_panel_tables(page) == []
+
+    def test_valid_alt_table_returned(self):
+        alt_cols = list(PanelScheduleConfig.ALT_COLUMNS)
+        data_row = [str(i) for i in range(len(alt_cols))]
+        page = MagicMock()
+        page.extract_tables.return_value = [[alt_cols, data_row]]
+        result = _extract_alt_panel_tables(page)
+        assert isinstance(result, list)
+
+    def test_no_rows_after_header_skipped(self):
+        alt_cols = list(PanelScheduleConfig.ALT_COLUMNS)
+        page = MagicMock()
+        page.extract_tables.return_value = [[alt_cols]]  # header only, no data rows
+        result = _extract_alt_panel_tables(page)
+        assert result == []
+
+    def test_insufficient_alt_cols_skipped(self):
+        # Table with only 3 columns matching ALT_COLUMNS (need 5+ with CKT)
+        page = MagicMock()
+        page.extract_tables.return_value = [[
+            ["CKT", "LOAD DESCRIPTION", "PHASE"],
+            ["1", "Lights", "3"],
+        ]]
+        result = _extract_alt_panel_tables(page)
+        assert result == []
+
+
+# ===========================================================================
+# 36. extract_page_tables — mock page branches
+# ===========================================================================
+
+class TestExtractPageTables:
+    def test_empty_page_returns_empty(self):
+        page = MagicMock()
+        page.extract_tables.return_value = []
+        assert extract_page_tables(page) == []
+
+    def test_single_row_table_skipped(self):
+        page = MagicMock()
+        page.extract_tables.return_value = [[list(DUAL_COLS)]]  # only header, no data
+        assert extract_page_tables(page) == []
+
+    def test_low_score_header_skipped(self):
+        page = MagicMock()
+        page.extract_tables.return_value = [[
+            ["X", "Y", "Z", "A", "B"],
+            ["1", "2", "3", "4", "5"],
+        ]]
+        assert extract_page_tables(page) == []
+
+    def test_valid_dual_table_returned(self):
+        table = _make_dual_table(3)
+        page = MagicMock()
+        page.extract_tables.return_value = [table]
+        result = extract_page_tables(page)
+        assert len(result) >= 1
+
+    def test_no_rows_after_header_returns_empty(self):
+        # Table with a valid header but no data rows after it
+        header = list(DUAL_COLS)
+        # Make score high by having header at idx=0, but rows comes from table[1:]
+        # The table has only [header], so rows = [] → continue
+        page = MagicMock()
+        page.extract_tables.return_value = [[header]]
+        result = extract_page_tables(page)
+        assert result == []
+
+
+# ===========================================================================
+# 37. _extract_and_save_metadata
+# ===========================================================================
+
+class TestExtractAndSaveMetadata:
+    def test_adds_new_entry_to_list(self):
+        lst = []
+        _extract_and_save_metadata(
+            "BRANCH PANEL: LP-1\nVOLTAGE: 120V\n", "LP-1", "test.pdf", lst
+        )
+        assert len(lst) == 1
+        assert lst[0]["panel_name"] == "LP-1"
+
+    def test_updates_existing_entry_for_same_panel(self):
+        lst = [{"panel_name": "LP-1", "pdf_file": "test.pdf"}]
+        _extract_and_save_metadata(
+            "BRANCH PANEL: LP-1\nVOLTAGE: 208Y/120V\n", "LP-1", "test.pdf", lst
+        )
+        # Must merge into the existing entry, not append a duplicate
+        assert len(lst) == 1
+        assert lst[0]["panel_name"] == "LP-1"
+
+    def test_exception_does_not_propagate(self):
+        module_path = (
+            "bas_adopter_cip_sld_skm.steps.create_dataset"
+            ".panel_schedule_extractor.extract_panel_metadata"
+        )
+        with patch(module_path, side_effect=RuntimeError("boom")):
+            lst = []
+            _extract_and_save_metadata("text", "LP-1", "test.pdf", lst)
+        assert lst == []
+
+
+# ===========================================================================
+# 38. _extract_and_save_schedule
+# ===========================================================================
+
+class TestExtractAndSaveSchedule:
+    def test_extracts_and_saves_table(self, tmp_path):
+        mock_cropped = MagicMock()
+        mock_cropped.extract_table.return_value = [
+            ["CKT", "TRIP"],
+            ["1", "20"],
+            ["2", "30"],
+        ]
+        _extract_and_save_schedule(mock_cropped, tmp_path, "LP-1A")
+        assert len(list(tmp_path.glob("*.csv"))) == 1
+
+    def test_no_table_data_does_not_save(self, tmp_path):
+        mock_cropped = MagicMock()
+        mock_cropped.extract_table.return_value = None
+        _extract_and_save_schedule(mock_cropped, tmp_path, "LP-1A")
+        assert len(list(tmp_path.glob("*.csv"))) == 0
+
+    def test_single_row_table_not_saved(self, tmp_path):
+        mock_cropped = MagicMock()
+        mock_cropped.extract_table.return_value = [["CKT", "TRIP"]]  # header only
+        _extract_and_save_schedule(mock_cropped, tmp_path, "LP-1A")
+        assert len(list(tmp_path.glob("*.csv"))) == 0
+
+    def test_exception_does_not_propagate(self, tmp_path):
+        mock_cropped = MagicMock()
+        mock_cropped.extract_table.side_effect = RuntimeError("PDF error")
+        _extract_and_save_schedule(mock_cropped, tmp_path, "LP-1A")  # must not raise
+
+
+# ===========================================================================
+# 39. _extract_and_count_summary
+# ===========================================================================
+
+class TestExtractAndCountSummary:
+    def test_returns_1_when_summary_saved(self, tmp_path):
+        result = _extract_and_count_summary(LOAD_SUMMARY_TEXT, tmp_path, "LP-1A")
+        assert result == 1
+
+    def test_returns_0_when_no_summary(self, tmp_path):
+        result = _extract_and_count_summary("No summary here\n", tmp_path, "LP-1A")
+        assert result == 0
+
+    def test_exception_returns_0(self, tmp_path):
+        module_path = (
+            "bas_adopter_cip_sld_skm.steps.create_dataset"
+            ".panel_schedule_extractor.extract_load_summary"
+        )
+        with patch(module_path, side_effect=RuntimeError("boom")):
+            result = _extract_and_count_summary("text", tmp_path, "LP-1A")
+        assert result == 0
+
+
+# ===========================================================================
+# 40. _validate_table_basic
+# ===========================================================================
+
+class TestValidateTableBasic:
+    def _make_table(self, bbox=(0, 0, 500, 400)):
+        t = MagicMock()
+        t.bbox = bbox
+        return t
+
+    def _make_page(self, width=600, height=800):
+        p = MagicMock()
+        p.width = width
+        p.height = height
+        return p
+
+    def test_too_small_returns_false(self):
+        assert _validate_table_basic(
+            self._make_table(bbox=(0, 0, 5, 5)),
+            self._make_page(),
+            "BRANCH PANEL: LP-1\nCKT 1 20A",
+        ) is False
+
+    def test_empty_text_returns_false(self):
+        assert _validate_table_basic(
+            self._make_table(), self._make_page(), ""
+        ) is False
+
+    def test_not_panel_schedule_returns_false(self):
+        assert _validate_table_basic(
+            self._make_table(),
+            self._make_page(),
+            "WIRE AND CONDUIT SCHEDULE CKT 1",
+        ) is False
+
+    def test_valid_returns_true(self):
+        assert _validate_table_basic(
+            self._make_table(),
+            self._make_page(),
+            "BRANCH PANEL: LP-1\nCKT 1 20A LIGHTING",
+        ) is True
+
+
+# ===========================================================================
+# 41. _process_single_table
+# ===========================================================================
+
+class TestProcessSingleTable:
+    def _make_mock_page(self, text, width=600, height=800):
+        page = MagicMock()
+        page.width = width
+        page.height = height
+        mock_cropped = MagicMock()
+        mock_cropped.extract_text.return_value = text
+        mock_cropped.extract_table.return_value = [["CKT", "TRIP"], ["1", "20"]]
+        page.crop.return_value = mock_cropped
+        return page
+
+    def _make_table(self, bbox=(0, 0, 500, 400)):
+        t = MagicMock()
+        t.bbox = bbox
+        return t
+
+    def test_too_small_table_returns_zero(self, tmp_path):
+        page = self._make_mock_page("BRANCH PANEL: LP-1\nCKT 1 20A")
+        table = self._make_table(bbox=(0, 0, 5, 5))
+        result = _process_single_table(table, page, 1, "test.pdf", tmp_path, [])
+        assert result["panels_found"] == 0
+
+    def test_no_panel_name_in_text_returns_zero(self, tmp_path):
+        page = self._make_mock_page("WIRE SCHEDULE CKT 1 20A")
+        table = self._make_table()
+        result = _process_single_table(table, page, 1, "test.pdf", tmp_path, [])
+        assert result["panels_found"] == 0
+
+    def test_valid_table_increments_counter(self, tmp_path):
+        page = self._make_mock_page("BRANCH PANEL: LP-1\nCKT 1 20A LIGHTING")
+        table = self._make_table()
+        general_info: list = []
+        result = _process_single_table(table, page, 1, "test.pdf", tmp_path, general_info)
+        assert result["panels_found"] == 1
+        assert len(general_info) == 1
+
+
+# ===========================================================================
+# 42. _process_pdf_page
+# ===========================================================================
+
+class TestProcessPdfPage:
+    def test_no_panels_returns_zero(self, tmp_path):
+        page = MagicMock()
+        page.extract_text.return_value = "No panels here"
+        page.extract_tables.return_value = []
+        result = _process_pdf_page(page, 1, "test.pdf", tmp_path, [])
+        assert result["panels_found"] == 0
+
+    def test_exception_in_text_extraction_continues(self, tmp_path):
+        page = MagicMock()
+        # First call raises (full-text scan), second returns valid text
+        page.extract_text.side_effect = [
+            RuntimeError("PDF error"),
+            "BRANCH PANEL: LP-1\nCKT 1 20A",
+        ]
+        page.extract_tables.return_value = []
+        result = _process_pdf_page(page, 1, "test.pdf", tmp_path, [])
+        assert result["panels_found"] == 0
+
+    def test_exception_in_table_parse_returns_zero(self, tmp_path):
+        page = MagicMock()
+        page.extract_text.return_value = "BRANCH PANEL: LP-1\nCKT 1 20A LIGHTING"
+        module_path = (
+            "bas_adopter_cip_sld_skm.steps.create_dataset"
+            ".panel_schedule_extractor.extract_page_tables"
+        )
+        with patch(module_path, side_effect=RuntimeError("tables broken")):
+            result = _process_pdf_page(page, 1, "test.pdf", tmp_path, [])
+        assert result["panels_found"] == 0
+
+    def test_panels_and_tables_returns_count(self, tmp_path):
+        page_text = "BRANCH PANEL: LP-1\nCKT 1 20A LIGHTING\nVOLTAGE: 120V\n"
+        page = MagicMock()
+        page.extract_text.return_value = page_text
+        alt_cols = PanelScheduleConfig.ALT_COLUMNS
+        df = pd.DataFrame(
+            [[str(i) for i in range(len(alt_cols))]],
+            columns=alt_cols,
+        )
+        module_path = (
+            "bas_adopter_cip_sld_skm.steps.create_dataset"
+            ".panel_schedule_extractor.extract_page_tables"
+        )
+        save_path = (
+            "bas_adopter_cip_sld_skm.steps.create_dataset"
+            ".panel_schedule_extractor._save_panel_schedule"
+        )
+        with patch(module_path, return_value=[df]):
+            with patch(save_path, return_value=True):
+                result = _process_pdf_page(page, 1, "test.pdf", tmp_path, [])
+        assert result["panels_found"] >= 0  # ran without error
+
+
+# ===========================================================================
+# 43. _process_single_pdf
+# ===========================================================================
+
+class TestProcessSinglePdf:
+    def test_file_not_found_returns_error(self, tmp_path):
+        pdf_path = tmp_path / "nonexistent.pdf"
+        result = _process_single_pdf(pdf_path, tmp_path / "out", [])
+        assert result["errors"] == 1
+
+    def test_permission_error_returns_error(self, tmp_path):
+        pdf_path = tmp_path / "test.pdf"
+        pdf_path.write_bytes(b"%PDF-1.4")
+        with patch(
+            "bas_adopter_cip_sld_skm.steps.create_dataset"
+            ".panel_schedule_extractor.pdfplumber.open",
+            side_effect=PermissionError("Access denied"),
+        ):
+            result = _process_single_pdf(pdf_path, tmp_path / "out", [])
+        assert result["errors"] == 1
+
+    def test_generic_exception_returns_error(self, tmp_path):
+        pdf_path = tmp_path / "test.pdf"
+        pdf_path.write_bytes(b"%PDF-1.4")
+        with patch(
+            "bas_adopter_cip_sld_skm.steps.create_dataset"
+            ".panel_schedule_extractor.pdfplumber.open",
+            side_effect=Exception("Corrupt PDF"),
+        ):
+            result = _process_single_pdf(pdf_path, tmp_path / "out", [])
+        assert result["errors"] == 1
+
+    def test_successful_empty_pdf_returns_zero_panels(self, tmp_path):
+        pdf_path = tmp_path / "test.pdf"
+        pdf_path.write_bytes(b"%PDF-1.4")
+        mock_page = MagicMock()
+        mock_page.extract_text.return_value = ""
+        mock_page.extract_tables.return_value = []
+        mock_pdf = MagicMock()
+        mock_pdf.pages = [mock_page]
+        mock_pdf.__enter__ = lambda s: mock_pdf
+        mock_pdf.__exit__ = MagicMock(return_value=False)
+        with patch(
+            "bas_adopter_cip_sld_skm.steps.create_dataset"
+            ".panel_schedule_extractor.pdfplumber.open",
+            return_value=mock_pdf,
+        ):
+            result = _process_single_pdf(pdf_path, tmp_path / "out", [])
+        assert result["errors"] == 0
+        assert result["panels_found"] == 0
+
+
+# ===========================================================================
+# 44. _save_general_information
+# ===========================================================================
+
+class TestSaveGeneralInformation:
+    def test_empty_list_returns_false(self, tmp_path):
+        assert _save_general_information([], tmp_path) is False
+
+    def test_successful_save_returns_true(self, tmp_path):
+        data = [{"panel_name": "LP-1", "pdf_file": "test.pdf"}]
+        result = _save_general_information(data, tmp_path)
+        assert result is True
+        assert len(list(tmp_path.glob("*.csv"))) == 1
+
+    def test_permission_error_saves_fallback(self, tmp_path):
+        data = [{"panel_name": "LP-1", "pdf_file": "test.pdf"}]
+        with patch("pandas.DataFrame.to_csv", side_effect=[PermissionError("locked"), None]):
+            result = _save_general_information(data, tmp_path)
+        assert result is True
+
+    def test_os_error_returns_false(self, tmp_path):
+        data = [{"panel_name": "LP-1", "pdf_file": "test.pdf"}]
+        with patch("pandas.DataFrame.to_csv", side_effect=OSError("disk full")):
+            result = _save_general_information(data, tmp_path)
+        assert result is False
+
+    def test_generic_exception_returns_false(self, tmp_path):
+        data = [{"panel_name": "LP-1", "pdf_file": "test.pdf"}]
+        with patch("pandas.DataFrame.to_csv", side_effect=RuntimeError("unexpected")):
+            result = _save_general_information(data, tmp_path)
+        assert result is False
+
+
+# ===========================================================================
+# 45. extract_panels — various paths
+# ===========================================================================
+
+class TestExtractPanelsEdgeCases:
+    def test_empty_pdf_list_returns_failure(self, tmp_path):
+        result = extract_panels([], tmp_path / "out")
+        assert result["success"] is False
+
+    def test_permission_error_on_mkdir_returns_failure(self, tmp_path):
+        with patch("pathlib.Path.mkdir", side_effect=PermissionError("no access")):
+            result = extract_panels([tmp_path / "x.pdf"], tmp_path / "out")
+        assert result["success"] is False
+
+    def test_nonexistent_pdf_counted_as_failed(self, tmp_path):
+        result = extract_panels([tmp_path / "fake.pdf"], tmp_path / "out")
+        assert result["pdfs_failed"] == 1
+        assert result["success"] is False
+
+    def test_successful_extraction_with_mocked_pdf(self, tmp_path):
+        panel_text = "BRANCH PANEL: LP-1\nCKT 1 20A LIGHTING\nVOLTAGE: 120V\n"
+        mock_page = MagicMock()
+        mock_page.extract_text.return_value = panel_text
+        mock_page.extract_tables.return_value = []
+        mock_pdf = MagicMock()
+        mock_pdf.pages = [mock_page]
+        mock_pdf.__enter__ = lambda s: mock_pdf
+        mock_pdf.__exit__ = MagicMock(return_value=False)
+        fake_pdf = tmp_path / "test.pdf"
+        fake_pdf.write_bytes(b"%PDF-1.4")
+        with patch(
+            "bas_adopter_cip_sld_skm.steps.create_dataset"
+            ".panel_schedule_extractor.pdfplumber.open",
+            return_value=mock_pdf,
+        ):
+            result = extract_panels([fake_pdf], tmp_path / "out")
+        assert result["pdfs_processed"] == 1
+        assert result["pdfs_failed"] == 0
+
+    def test_permission_error_on_csv_write_adds_warning(self, tmp_path):
+        panel_text = "BRANCH PANEL: LP-1\nCKT 1 20A LIGHTING\nVOLTAGE: 120V\n"
+        alt_cols = PanelScheduleConfig.ALT_COLUMNS
+        df_table = pd.DataFrame(
+            [[str(i) for i in range(len(alt_cols))]], columns=alt_cols
+        )
+        mock_page = MagicMock()
+        mock_page.extract_text.return_value = panel_text
+        mock_page.extract_tables.return_value = [
+            [list(alt_cols), [str(i) for i in range(len(alt_cols))]]
+        ]
+        mock_pdf = MagicMock()
+        mock_pdf.pages = [mock_page]
+        mock_pdf.__enter__ = lambda s: mock_pdf
+        mock_pdf.__exit__ = MagicMock(return_value=False)
+        fake_pdf = tmp_path / "test.pdf"
+        fake_pdf.write_bytes(b"%PDF-1.4")
+        et_path = (
+            "bas_adopter_cip_sld_skm.steps.create_dataset"
+            ".panel_schedule_extractor.extract_page_tables"
+        )
+        with patch(
+            "bas_adopter_cip_sld_skm.steps.create_dataset"
+            ".panel_schedule_extractor.pdfplumber.open",
+            return_value=mock_pdf,
+        ):
+            with patch(et_path, return_value=[df_table]):
+                with patch(
+                    "pandas.DataFrame.to_csv",
+                    side_effect=PermissionError("locked"),
+                ):
+                    result = extract_panels([fake_pdf], tmp_path / "out")
+        assert "save_warnings" in result
+
+
+# ===========================================================================
+# 46. main() — entry point paths
+# ===========================================================================
+
+class TestMainFunction:
+    def test_no_args_exits(self):
+        with patch("sys.argv", ["prog"]):
+            with pytest.raises(SystemExit):
+                panel_extractor_main()
+
+    def test_nonexistent_pdf_exits(self, tmp_path):
+        nonexist = str(tmp_path / "noexist.pdf")
+        with patch("sys.argv", ["prog", nonexist, str(tmp_path / "out")]):
+            with pytest.raises(SystemExit):
+                panel_extractor_main(nonexist, str(tmp_path / "out"))
+
+    def test_successful_run_does_not_exit(self, tmp_path):
+        fake_pdf = tmp_path / "test.pdf"
+        fake_pdf.write_bytes(b"%PDF-1.4")
+        extract_path = (
+            "bas_adopter_cip_sld_skm.steps.create_dataset"
+            ".panel_schedule_extractor.extract_panels"
+        )
+        with patch(extract_path, return_value={
+            "success": True,
+            "total_panels": 1,
+            "panels_with_summary": 0,
+            "output_folder": str(tmp_path / "out"),
+        }):
+            panel_extractor_main(str(fake_pdf), str(tmp_path / "out"))
+
+    def test_failed_extraction_exits(self, tmp_path):
+        fake_pdf = tmp_path / "test.pdf"
+        fake_pdf.write_bytes(b"%PDF-1.4")
+        extract_path = (
+            "bas_adopter_cip_sld_skm.steps.create_dataset"
+            ".panel_schedule_extractor.extract_panels"
+        )
+        with patch(extract_path, return_value={
+            "success": False,
+            "total_panels": 0,
+            "panels_with_summary": 0,
+            "output_folder": str(tmp_path / "out"),
+        }):
+            with pytest.raises(SystemExit):
+                panel_extractor_main(str(fake_pdf), str(tmp_path / "out"))
+
+    def test_logging_configured_when_no_handlers(self, tmp_path):
+        import logging
+        fake_pdf = tmp_path / "test.pdf"
+        fake_pdf.write_bytes(b"%PDF-1.4")
+        extract_path = (
+            "bas_adopter_cip_sld_skm.steps.create_dataset"
+            ".panel_schedule_extractor.extract_panels"
+        )
+        # Remove all handlers temporarily to trigger the basicConfig branch
+        root_logger = logging.getLogger()
+        original_handlers = root_logger.handlers[:]
+        root_logger.handlers = []
+        try:
+            with patch(extract_path, return_value={
+                "success": True,
+                "total_panels": 0,
+                "panels_with_summary": 0,
+                "output_folder": str(tmp_path),
+            }):
+                panel_extractor_main(str(fake_pdf), str(tmp_path / "out"))
+        finally:
+            root_logger.handlers = original_handlers
+
 
 
 # ===========================================================================
